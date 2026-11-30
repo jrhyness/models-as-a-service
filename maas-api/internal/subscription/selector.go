@@ -897,6 +897,20 @@ func toResponse(sub *subscription) *SelectResponse {
 func toResponseWithResolvedModel(sub *subscription, resolvedModel string) *SelectResponse {
 	resp := toResponse(sub)
 	resp.ResolvedModel = resolvedModel
+	if sub == nil {
+		return resp
+	}
+	// TRLP limits are keyed on the modelref, not the requested identity: a
+	// request carrying a client-facing alias (bare or as a pair's name
+	// segment) must resolve to the matched ref's namespace/name so its rate
+	// limits apply. selected_subscription_key is built from this value, and
+	// the model TRLP's when predicates list the modelref identity — leaving
+	// a shared alias unresolved would drop the request onto the gateway
+	// default-deny limit (RHAI-135613). An exact pair already equals the
+	// ref's identity.
+	if ref := findModelRef(sub, resolvedModel); ref != nil {
+		resp.ResolvedModel = ref.Namespace + "/" + ref.Name
+	}
 	return resp
 }
 

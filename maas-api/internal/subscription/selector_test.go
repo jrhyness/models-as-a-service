@@ -1306,6 +1306,8 @@ func TestSelect_SharedAliasPerTenantModelRefs(t *testing.T) {
 	log := logger.New(false)
 
 	alias := "publishers/llm/models/gemma-31b-fp8"
+	const defaultRefIdentity = "llm/gemma-default-tenant"
+	const partnerRefIdentity = "llm/gemma-partner-tenant"
 	aliasedRef := func(name string) *unstructured.Unstructured {
 		ref := createMaaSModelRef(name, "llm", "LLMInferenceService")
 		if err := unstructured.SetNestedField(ref.Object, alias, "status", "resolvedModelAlias"); err != nil {
@@ -1342,29 +1344,40 @@ func TestSelect_SharedAliasPerTenantModelRefs(t *testing.T) {
 			)
 
 			t.Run("default tenant auto selection authorizes the shared alias", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
 				result, err := selector.Select([]string{"default-tenant"}, "", "", alias)
 				if err != nil {
 					t.Fatalf("Select: %v", err)
 				}
 				if result.Name != "default-sub" {
-					t.Errorf("Subscription = %q, want %q", result.Name, "default-sub")
+					t.Errorf("Name = %q, want %q", result.Name, "default-sub")
 				}
-				if result.ResolvedModel != alias {
-					t.Errorf("ResolvedModel = %q, want the raw shared alias %q (no arbitrary carrier rewrite)", result.ResolvedModel, alias)
+				// The raw alias is matched against the caller's own
+				// subscription, and the response's ResolvedModel is the
+				// matched ref's identity: selected_subscription_key is built
+				// from it and must match the model TRLP's when predicate
+				// (keyed on the modelref), not the shared alias.
+				if result.ResolvedModel != defaultRefIdentity {
+					t.Errorf("ResolvedModel = %q, want the caller's matched ref %q", result.ResolvedModel, defaultRefIdentity)
 				}
 			})
 
 			t.Run("default tenant explicit selection authorizes the shared alias", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
 				result, err := selector.Select([]string{"default-tenant"}, "", "default-sub", alias)
 				if err != nil {
 					t.Fatalf("Select: %v", err)
 				}
 				if result.Name != "default-sub" {
-					t.Errorf("Subscription = %q, want %q", result.Name, "default-sub")
+					t.Errorf("Name = %q, want %q", result.Name, "default-sub")
+				}
+				if result.ResolvedModel != defaultRefIdentity {
+					t.Errorf("ResolvedModel = %q, want the caller's matched ref %q", result.ResolvedModel, defaultRefIdentity)
 				}
 			})
 
 			t.Run("caller without the model in its subscription is denied", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
 				_, err := selector.Select([]string{"unsubscribed-tenant"}, "", "unsubscribed-sub", alias)
 				var notInSub *subscription.ModelNotInSubscriptionError
 				if !errors.As(err, &notInSub) {
@@ -1372,13 +1385,42 @@ func TestSelect_SharedAliasPerTenantModelRefs(t *testing.T) {
 				}
 			})
 
-			t.Run("canonical carrier identity still resolves exactly", func(t *testing.T) {
-				result, err := selector.Select([]string{"default-tenant"}, "", "", "llm/gemma-default-tenant")
+			t.Run("partner tenant auto selection authorizes the shared alias", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+				result, err := selector.Select([]string{"partner-tenant"}, "", "", alias)
 				if err != nil {
 					t.Fatalf("Select: %v", err)
 				}
-				if result.ResolvedModel != "llm/gemma-default-tenant" {
-					t.Errorf("ResolvedModel = %q, want %q", result.ResolvedModel, "llm/gemma-default-tenant")
+				if result.Name != "partner-sub" {
+					t.Errorf("Name = %q, want %q", result.Name, "partner-sub")
+				}
+				if result.ResolvedModel != partnerRefIdentity {
+					t.Errorf("ResolvedModel = %q, want the caller's matched ref %q", result.ResolvedModel, partnerRefIdentity)
+				}
+			})
+
+			t.Run("partner tenant explicit selection authorizes the shared alias", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+				result, err := selector.Select([]string{"partner-tenant"}, "", "partner-sub", alias)
+				if err != nil {
+					t.Fatalf("Select: %v", err)
+				}
+				if result.Name != "partner-sub" {
+					t.Errorf("Name = %q, want %q", result.Name, "partner-sub")
+				}
+				if result.ResolvedModel != partnerRefIdentity {
+					t.Errorf("ResolvedModel = %q, want the caller's matched ref %q", result.ResolvedModel, partnerRefIdentity)
+				}
+			})
+
+			t.Run("canonical carrier identity still resolves exactly", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+				result, err := selector.Select([]string{"default-tenant"}, "", "", defaultRefIdentity)
+				if err != nil {
+					t.Fatalf("Select: %v", err)
+				}
+				if result.ResolvedModel != defaultRefIdentity {
+					t.Errorf("ResolvedModel = %q, want %q", result.ResolvedModel, defaultRefIdentity)
 				}
 			})
 		})
