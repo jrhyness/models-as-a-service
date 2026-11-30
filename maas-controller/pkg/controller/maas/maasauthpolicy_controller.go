@@ -1600,8 +1600,19 @@ func (r *MaaSAuthPolicyReconciler) aggregateModelSubjectAllowlists(ctx context.C
 			entry.Users = deduplicateAndSort(entry.Users)
 			aggregate[key] = entry
 
+			// A shared model has one modelRef per tenant in the model's
+			// namespace, and several modelRefs may carry the same
+			// resolvedModelAlias. The alias key must merge contributions
+			// from every policy referencing a carrier, not overwrite: the
+			// gateway group-membership check uses the caller's identity
+			// against this entry, and dropping the other tenant's subjects
+			// would deny their valid requests (RHAI-135613). Subscription
+			// selection in maas-api remains the tenant-scoped authorizer.
 			for _, altKey := range r.resolveHeaderModelKeys(ctx, ref) {
-				aggregate[altKey] = entry
+				existing := aggregate[altKey]
+				existing.Groups = deduplicateAndSort(append(existing.Groups, entry.Groups...))
+				existing.Users = deduplicateAndSort(append(existing.Users, entry.Users...))
+				aggregate[altKey] = existing
 			}
 		}
 	}

@@ -18,6 +18,8 @@ package maas
 
 import (
 	"context"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -28,9 +30,11 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -3138,4 +3142,104 @@ func TestMaaSAuthPolicyReconciler_NoRequeueWhenUnchanged(t *testing.T) {
 	if result.RequeueAfter != 0 {
 		t.Errorf("second Reconcile: RequeueAfter = %s, want 0 (no spec change, no enforcement wait needed)", result.RequeueAfter)
 	}
+}
+
+// RHAI-135613: two MaaSModelRefs in one namespace (per-tenant refs for a
+// shared model) resolve to the same status.resolvedModelAlias. The gateway
+// AuthPolicy's model_access map keys those refs' subject allowlists by the
+// alias, so contributions from every referencing policy must merge — the
+// last-processed policy must not overwrite the other tenant's subjects,
+// which would deny that tenant's valid requests at the gateway.
+func TestAggregateModelSubjectAllowlistsSharedAlias(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := maasv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+
+	const (
+		modelNS    = "mdca"
+		sharedAlia = "publishers/mdca/models/gemma-31b-fp8"
+	)
+	newModelRef := func(name string) *maasv1alpha1.MaaSModelRef {
+		return &maasv1alpha1.MaaSModelRef{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: modelNS},
+			Status:     maasv1alpha1.MaaSModelStatus{ResolvedModelAlias: sharedAlia},
+		}
+	}
+	newPolicy := func(name, refName string, groups []string, users []string) *maasv1alpha1.MaaSAuthPolicy {
+		groupRefs := make([]maasv1alpha1.GroupReference, 0, len(groups))
+		for _, g := range groups {
+			groupRefs = append(groupRefs, maasv1alpha1.GroupReference{Name: g})
+		}
+		return &maasv1alpha1.MaaSAuthPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: modelNS},
+			Spec: maasv1alpha1.MaaSAuthPolicySpec{
+				ModelRefs: []maasv1alpha1.ModelRef{{Name: refName, Namespace: modelNS}},
+				Subjects:  maasv1alpha1.SubjectSpec{Groups: groupRefs, Users: users},
+			},
+		}
+	}
+	defaultPolicy := newPolicy("default-policy", "gemma-default-tenant", []string{"default-admins"}, []string{"alice@default"})
+	partnerPolicy := newPolicy("partner-policy", "gemma-partner-tenant", []string{"partner-users"}, []string{"bob@partner"})
+	defaultRef := newModelRef("gemma-default-tenant")
+	partnerRef := newModelRef("gemma-partner-tenant")
+
+	// Both policy orders must produce the same merged alias entry.
+	for _, tc := range []struct {
+		name     string
+		policies []*maasv1alpha1.MaaSAuthPolicy
+	}{
+		{"default policy listed first", []*maasv1alpha1.MaaSAuthPolicy{defaultPolicy, partnerPolicy}},
+		{"partner policy listed first", []*maasv1alpha1.MaaSAuthPolicy{partnerPolicy, defaultPolicy}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []client.Object{defaultRef, partnerRef}
+			for i := range tc.policies {
+				objs = append(objs, tc.policies[i])
+			}
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(objs...).
+				WithStatusSubresource(&maasv1alpha1.MaaSModelRef{}).
+				Build()
+			r := &MaaSAuthPolicyReconciler{Client: c, Scheme: scheme}
+
+			aggregate, err := r.aggregateModelSubjectAllowlists(context.Background(), modelNS)
+			if err != nil {
+				t.Fatalf("aggregateModelSubjectAllowlists: %v", err)
+			}
+
+			alias, ok := aggregate[sharedAlia]
+			if !ok {
+				t.Fatalf("model_access has no entry for shared alias %q (keys: %v)", sharedAlia, aggregateKeys(aggregate))
+			}
+			wantGroups := []string{"default-admins", "partner-users"}
+			wantUsers := []string{"alice@default", "bob@partner"}
+			if !reflect.DeepEqual(alias.Groups, wantGroups) {
+				t.Errorf("alias entry Groups = %v, want merged %v", alias.Groups, wantGroups)
+			}
+			if !reflect.DeepEqual(alias.Users, wantUsers) {
+				t.Errorf("alias entry Users = %v, want merged %v", alias.Users, wantUsers)
+			}
+
+			// The per-ref keys keep each policy's own subjects.
+			defaultEntry := aggregate[modelNS+"/gemma-default-tenant"]
+			if !reflect.DeepEqual(defaultEntry.Groups, []string{"default-admins"}) {
+				t.Errorf("per-ref Groups = %v, want [default-admins]", defaultEntry.Groups)
+			}
+			partnerEntry := aggregate[modelNS+"/gemma-partner-tenant"]
+			if !reflect.DeepEqual(partnerEntry.Users, []string{"bob@partner"}) {
+				t.Errorf("per-ref Users = %v, want [bob@partner]", partnerEntry.Users)
+			}
+		})
+	}
+}
+
+func aggregateKeys(m map[string]modelSubjectAllowlist) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
