@@ -320,6 +320,43 @@ func TestMaaSSubscriptionReconciler_SharedRouteModelRefsShareLimits(t *testing.T
 	if !reflect.DeepEqual(specA, specB) {
 		t.Errorf("TRLP specs differ between modelrefs sharing one route:\nref-a: %v\nref-b: %v", specA, specB)
 	}
+
+	// The subscriptions annotation must list only the subscriptions that
+	// directly reference the TRLP's own modelref. cleanupStaleTRLPs deletes a
+	// TRLP when a subscription listed in that annotation drops the modelref,
+	// so listing shared-route sibling contributors there makes every
+	// subscription delete its siblings' TRLPs and the recreating reconciles
+	// fight forever (each recreate re-triggers the sibling's cleanup).
+	assertTRLPAnnotation := func(t *testing.T, name, key, want string) {
+		t.Helper()
+		trlp := &unstructured.Unstructured{}
+		trlp.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+		if err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, trlp); err != nil {
+			t.Fatalf("Get TokenRateLimitPolicy %q: %v", name, err)
+		}
+		if got := trlp.GetAnnotations()[key]; got != want {
+			t.Errorf("TRLP %q annotation %q = %q, want %q", name, key, got, want)
+		}
+	}
+	assertTRLPAnnotation(t, "maas-trlp-ref-a", "maas.opendatahub.io/subscriptions", "default/sub-a")
+	assertTRLPAnnotation(t, "maas-trlp-ref-b", "maas.opendatahub.io/subscriptions", "default/sub-b")
+	// The union contributor list is kept separately for observability.
+	assertTRLPAnnotation(t, "maas-trlp-ref-a", "maas.opendatahub.io/shared-route-subscriptions", "default/sub-a,default/sub-b")
+	assertTRLPAnnotation(t, "maas-trlp-ref-b", "maas.opendatahub.io/shared-route-subscriptions", "default/sub-a,default/sub-b")
+
+	// Regression for the reconcile fight: reconciling either subscription
+	// again must not delete the sibling's TRLP. Before the direct/sibling
+	// annotation split, each reconcile's stale cleanup found itself in the
+	// sibling TRLP's subscriptions annotation (written there by the union)
+	// and deleted it.
+	for _, req := range []ctrl.Request{reqA, reqB, reqA} {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile %s: %v", req.Name, err)
+		}
+	}
+	for _, name := range []string{"maas-trlp-ref-a", "maas-trlp-ref-b"} {
+		getTRLPLimits(t, name) // fails the test if the TRLP was deleted
+	}
 }
 
 func TestMaaSSubscriptionReconciler_MapGeneratedTRLPToParent_AllModelSubscriptions(t *testing.T) {

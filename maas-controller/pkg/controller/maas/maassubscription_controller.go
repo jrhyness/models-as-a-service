@@ -601,6 +601,14 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	}
 
 	subs := subInfosForModelRef(log, allSubs, modelNamespace, modelName)
+	// Direct contributors only, captured before the shared-route sibling merge
+	// below: the TRLP's subscriptions annotation must keep meaning
+	// "subscriptions whose spec.modelRefs include this modelref", because
+	// cleanupStaleTRLPs deletes a TRLP when a subscription listed there drops
+	// the modelref. Listing sibling contributors there would make every
+	// subscription on a shared route delete its siblings' TRLPs, and the
+	// recreating reconciles would fight forever.
+	directNames := sortedUniqueSubNames(subs)
 
 	// If all subscriptions were skipped due to invalid limits, treat as no effective
 	// subscriptions — delete the TRLP instead of writing one with empty limits.
@@ -676,7 +684,12 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		"app.kubernetes.io/component":         "token-rate-limit-policy",
 	})
 	policy.SetAnnotations(map[string]string{
-		"maas.opendatahub.io/subscriptions": strings.Join(subNames, ","),
+		// Direct contributors only (see directNames above): membership is the
+		// staleness signal for cleanupStaleTRLPs.
+		"maas.opendatahub.io/subscriptions": strings.Join(directNames, ","),
+		// Full contributor list including shared-route siblings, for
+		// observability; not read by any cleanup path.
+		"maas.opendatahub.io/shared-route-subscriptions": strings.Join(subNames, ","),
 	})
 
 	// Set HTTPRoute as owner for garbage collection (TRLP deleted when route is deleted)
@@ -753,6 +766,24 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		}
 	}
 	return nil
+}
+
+// sortedUniqueSubNames returns the sorted, deduplicated qualified names of the
+// subscriptions in infos. Mirrors the name list buildGroupedLimits returns, so
+// the direct-contributor annotation stays consistent with the limit groups.
+func sortedUniqueSubNames(infos []subInfo) []string {
+	seen := make(map[string]struct{}, len(infos))
+	names := make([]string, 0, len(infos))
+	for _, si := range infos {
+		name := qualifiedName(si.subNamespace, si.subName)
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // subInfosForModelRef turns the subscriptions referencing one modelref into
