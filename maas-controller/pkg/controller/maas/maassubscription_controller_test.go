@@ -18,7 +18,9 @@ package maas
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -217,6 +219,106 @@ func TestMaaSSubscriptionReconciler_DuplicateReconciliation(t *testing.T) {
 		t.Errorf("redundant TokenRateLimitPolicy update: ResourceVersion changed from %s to %s; "+
 			"reconciling sub-b should not update the TokenRateLimitPolicy when content is identical to sub-a's reconciliation",
 			rvAfterA, rvAfterB)
+	}
+}
+
+// TestMaaSSubscriptionReconciler_SharedRouteModelRefsShareLimits verifies that
+// modelrefs resolving to the same HTTPRoute each get a TRLP carrying the limit
+// groups of every modelref on that route (RHAI-135613). Kuadrant enforces only
+// one TokenRateLimitPolicy per target (GEP-713 "None" merge, oldest wins), so
+// without shared content the subscriptions of every modelref but the enforced
+// policy's match no limit and fall to the gateway default-deny limit.
+func TestMaaSSubscriptionReconciler_SharedRouteModelRefsShareLimits(t *testing.T) {
+	const (
+		namespace   = "default"
+		llmisvcName = "shared-llm"
+	)
+	route := &gatewayapiv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-route", Namespace: namespace, Labels: map[string]string{
+			"app.kubernetes.io/name":      llmisvcName,
+			"app.kubernetes.io/component": "llminferenceservice-router",
+			"app.kubernetes.io/part-of":   "llminferenceservice",
+		}},
+	}
+	// Two per-tenant modelrefs for one shared LLMInferenceService: both
+	// resolve to the same route.
+	refA := newMaaSModelRef("ref-a", namespace, "LLMInferenceService", llmisvcName)
+	refB := newMaaSModelRef("ref-b", namespace, "LLMInferenceService", llmisvcName)
+	subA := newMaaSSubscription("sub-a", namespace, "team-a", "ref-a", 100)
+	subB := newMaaSSubscription("sub-b", namespace, "team-b", "ref-b", 200)
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(route, refA, refB, subA, subB).
+		WithStatusSubresource(&maasv1alpha1.MaaSSubscription{}).
+		WithIndex(&maasv1alpha1.MaaSSubscription{}, "spec.modelRef", subscriptionModelRefIndexer).
+		Build()
+
+	r := &MaaSSubscriptionReconciler{Client: c, Scheme: scheme}
+	ctx := context.Background()
+
+	getTRLPLimits := func(t *testing.T, name string) (map[string]any, map[string]any) {
+		t.Helper()
+		trlp := &unstructured.Unstructured{}
+		trlp.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+		if err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, trlp); err != nil {
+			t.Fatalf("Get TokenRateLimitPolicy %q: %v", name, err)
+		}
+		spec, ok := trlp.Object["spec"].(map[string]any)
+		if !ok {
+			t.Fatalf("TRLP %q has no spec: %v", name, trlp.Object)
+		}
+		limits, ok := spec["limits"].(map[string]any)
+		if !ok {
+			t.Fatalf("TRLP %q has no limits: %v", name, spec)
+		}
+		return limits, spec
+	}
+
+	assertCoversBothTenants := func(t *testing.T, name string, limits map[string]any) {
+		t.Helper()
+		// Two distinct rate sets (100/min and 200/min) must yield two limit
+		// groups, and the predicates must cover both tenants' model-scoped
+		// subscription keys.
+		if len(limits) != 2 {
+			t.Errorf("TRLP %q has %d limit groups, want 2 (one per distinct rate set)", name, len(limits))
+		}
+		raw, err := json.Marshal(limits)
+		if err != nil {
+			t.Fatalf("Marshal limits: %v", err)
+		}
+		for _, key := range []string{
+			"default/sub-a@default/ref-a",
+			"default/sub-b@default/ref-b",
+		} {
+			if !strings.Contains(string(raw), key) {
+				t.Errorf("TRLP %q limits do not cover subscription key %q: %s", name, key, raw)
+			}
+		}
+	}
+
+	// Reconcile only sub-a: its TRLP must already cover sub-b, because every
+	// TRLP on a shared route is built from the subscriptions of all modelrefs
+	// resolving to the route, regardless of reconcile order.
+	reqA := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-a", Namespace: namespace}}
+	if _, err := r.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("Reconcile sub-a: %v", err)
+	}
+	limitsA, specA := getTRLPLimits(t, "maas-trlp-ref-a")
+	assertCoversBothTenants(t, "maas-trlp-ref-a", limitsA)
+
+	// Reconcile sub-b: its TRLP must carry identical limits, so it does not
+	// matter which of the two policies Kuadrant enforces.
+	reqB := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-b", Namespace: namespace}}
+	if _, err := r.Reconcile(ctx, reqB); err != nil {
+		t.Fatalf("Reconcile sub-b: %v", err)
+	}
+	limitsB, specB := getTRLPLimits(t, "maas-trlp-ref-b")
+	assertCoversBothTenants(t, "maas-trlp-ref-b", limitsB)
+
+	if !reflect.DeepEqual(specA, specB) {
+		t.Errorf("TRLP specs differ between modelrefs sharing one route:\nref-a: %v\nref-b: %v", specA, specB)
 	}
 }
 
