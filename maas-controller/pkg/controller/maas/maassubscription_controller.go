@@ -530,6 +530,12 @@ func (r *MaaSSubscriptionReconciler) reconcileTokenRateLimitPolicies(ctx context
 		if err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
 			return err
 		}
+		// The enforced policy on a shared route may belong to a sibling
+		// modelref (oldest wins); rebuild the siblings so they pick up this
+		// subscription's changes too.
+		if err := r.reconcileSiblingTRLPsForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
+			return err
+		}
 	}
 	if err := r.cleanupStaleTRLPs(ctx, log, subscription); err != nil {
 		return err
@@ -683,14 +689,20 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		"app.kubernetes.io/part-of":           "maas-subscription",
 		"app.kubernetes.io/component":         "token-rate-limit-policy",
 	})
-	policy.SetAnnotations(map[string]string{
+	trlpAnnotations := map[string]string{
 		// Direct contributors only (see directNames above): membership is the
 		// staleness signal for cleanupStaleTRLPs.
 		"maas.opendatahub.io/subscriptions": strings.Join(directNames, ","),
+	}
+	// Only routes with more than one modelref get the union annotation, so
+	// single-modelref TRLPs stay byte-identical to pre-shared-route output
+	// and existing policies are not rewritten on upgrade.
+	if len(siblingRefs) > 0 {
 		// Full contributor list including shared-route siblings, for
 		// observability; not read by any cleanup path.
-		"maas.opendatahub.io/shared-route-subscriptions": strings.Join(subNames, ","),
-	})
+		trlpAnnotations["maas.opendatahub.io/shared-route-subscriptions"] = strings.Join(subNames, ",")
+	}
+	policy.SetAnnotations(trlpAnnotations)
 
 	// Set HTTPRoute as owner for garbage collection (TRLP deleted when route is deleted)
 	if err := controllerutil.SetControllerReference(route, policy, r.Scheme); err != nil {
@@ -740,6 +752,12 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 			}
 			for k, v := range policy.GetAnnotations() {
 				mergedAnnotations[k] = v
+			}
+			// Drop the union annotation when it is no longer desired (the last
+			// sibling modelref left the route): the merge above only adds or
+			// updates keys, so without this the stale list would persist.
+			if _, desired := policy.GetAnnotations()["maas.opendatahub.io/shared-route-subscriptions"]; !desired {
+				delete(mergedAnnotations, "maas.opendatahub.io/shared-route-subscriptions")
 			}
 			existing.SetAnnotations(mergedAnnotations)
 
@@ -817,11 +835,70 @@ func subInfosForModelRef(log logr.Logger, subs []maasv1alpha1.MaaSSubscription, 
 	return infos
 }
 
+// reconcileSiblingTRLPsForModel rebuilds the TokenRateLimitPolicies of every
+// other modelref resolving to the same HTTPRoute as modelNamespace/modelName.
+//
+// Kuadrant enforces only one TokenRateLimitPolicy per route target (GEP-713
+// "None" merge: oldest wins), so the enforced policy may be a sibling's. When
+// a subscription is created, deleted or changes limits, reconciling only its
+// own modelref's TRLP would leave that sibling policy stale — the enforced
+// policy would keep missing the subscription's limits, and its requests would
+// fall to the gateway default-deny limit until an unrelated event rebuilt the
+// sibling (RHAI-135613). Every TRLP on a shared route is built from the union
+// of all modelrefs on the route, so each rebuild converges to identical
+// content and the no-op update check in updateExistingTRLP keeps repeated
+// rebuilds from fighting.
+//
+// A sibling rebuild that fails is skipped and logged rather than failing this
+// subscription's reconcile: on this branch the tenant gateway validation
+// returns plain errors for real gateway mismatches as well as transient
+// lookup failures, so the two cannot be distinguished, and another tenant's
+// state (mismatched gateway, onboarding, teardown) must not block this
+// tenant's TRLP build. The sibling's own subscription reconciles rebuild its
+// policy, and this subscription's next reconcile retries the rebuild.
+func (r *MaaSSubscriptionReconciler) reconcileSiblingTRLPsForModel(ctx context.Context, log logr.Logger, modelNamespace, modelName string) error {
+	httpRouteName, httpRouteNS, err := findHTTPRouteForModel(ctx, r.Client, modelNamespace, modelName)
+	if err != nil {
+		// A missing model or route was already handled by this model's own
+		// TRLP reconcile (deleted or skipped); there is nothing to refresh.
+		if errors.Is(err, ErrModelNotFound) || errors.Is(err, ErrHTTPRouteNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to resolve HTTPRoute for model %s/%s: %w", modelNamespace, modelName, err)
+	}
+	siblingRefs, err := findSiblingModelRefsForRoute(ctx, r.Client, modelNamespace, modelName, httpRouteName, httpRouteNS)
+	if err != nil {
+		return fmt.Errorf("failed to list sibling modelrefs for route %s/%s: %w", httpRouteNS, httpRouteName, err)
+	}
+	for i := range siblingRefs {
+		sibling := siblingRefs[i]
+		log.Info("Rebuilding sibling TokenRateLimitPolicy on shared route",
+			"model", modelNamespace+"/"+sibling.Name, "trigger", modelNamespace+"/"+modelName)
+		if err := r.reconcileTRLPForModel(ctx, log, modelNamespace, sibling.Name); err != nil {
+			log.Error(err, "Skipping sibling TokenRateLimitPolicy rebuild on shared route",
+				"model", modelNamespace+"/"+sibling.Name, "trigger", modelNamespace+"/"+modelName)
+			continue
+		}
+	}
+	return nil
+}
+
 // findSiblingModelRefsForRoute returns the MaaSModelRefs in modelNamespace,
 // other than modelName, that resolve to the same HTTPRoute. Modelrefs that
 // cannot be resolved (missing, deleting, unknown kind, or no route yet) are
 // skipped: they contribute no limits to their own TRLP either.
+//
+// Modelrefs referencing a different underlying service are skipped before any
+// route lookup: routes are keyed by the referenced service name (the llmisvc
+// resolver selects routes labeled app.kubernetes.io/name=<spec.modelRef.name>),
+// so only refs with the same service name can share a route. The kind string
+// is not compared because it varies for the same object ("llmisvc" vs
+// "LLMInferenceService").
 func findSiblingModelRefsForRoute(ctx context.Context, c client.Reader, modelNamespace, modelName, httpRouteName, httpRouteNS string) ([]maasv1alpha1.MaaSModelRef, error) {
+	own := &maasv1alpha1.MaaSModelRef{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: modelNamespace, Name: modelName}, own); err != nil {
+		return nil, fmt.Errorf("failed to get MaaSModelRef %s/%s: %w", modelNamespace, modelName, err)
+	}
 	var refs maasv1alpha1.MaaSModelRefList
 	if err := c.List(ctx, &refs, client.InNamespace(modelNamespace)); err != nil {
 		return nil, fmt.Errorf("failed to list MaaSModelRefs in %s: %w", modelNamespace, err)
@@ -830,6 +907,9 @@ func findSiblingModelRefsForRoute(ctx context.Context, c client.Reader, modelNam
 	for i := range refs.Items {
 		ref := refs.Items[i]
 		if ref.Name == modelName || !ref.GetDeletionTimestamp().IsZero() {
+			continue
+		}
+		if ref.Spec.ModelRef.Name != own.Spec.ModelRef.Name {
 			continue
 		}
 		routeName, routeNS, err := findHTTPRouteForModel(ctx, c, modelNamespace, ref.Name)
@@ -989,6 +1069,12 @@ func (r *MaaSSubscriptionReconciler) handleDeletion(ctx context.Context, log log
 			log.Info("Rebuilding TokenRateLimitPolicy without deleted subscription", "model", modelRef.Namespace+"/"+modelRef.Name, "subscription", subscription.Name)
 			if err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
 				log.Error(err, "failed to reconcile TokenRateLimitPolicy during deletion, will retry", "model", modelRef.Namespace+"/"+modelRef.Name)
+				return ctrl.Result{}, err
+			}
+			// The deleted subscription also contributed limits to the sibling
+			// modelrefs' TRLPs on the same route; rebuild those without it.
+			if err := r.reconcileSiblingTRLPsForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
+				log.Error(err, "failed to reconcile sibling TokenRateLimitPolicy during deletion, will retry", "model", modelRef.Namespace+"/"+modelRef.Name)
 				return ctrl.Result{}, err
 			}
 		}
