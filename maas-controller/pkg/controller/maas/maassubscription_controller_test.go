@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,6 +37,7 @@ import (
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
+	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
 )
 
 // subscriptionModelRefIndexer is the field indexer function for MaaSSubscription.
@@ -538,6 +540,109 @@ func TestMaaSSubscriptionReconciler_SharedRouteAnnotationOnlyWhenShared(t *testi
 	}
 	if got := annotations["maas.opendatahub.io/subscriptions"]; got != "default/sub-a" {
 		t.Errorf("TRLP maas-trlp-ref-a subscriptions annotation = %q, want default/sub-a", got)
+	}
+}
+
+// TestMaaSSubscriptionReconciler_SharedRouteSkipsSiblingGatewayMismatch
+// verifies with two real tenants that a sibling tenant whose gateway is not
+// on the shared route is skipped — its subscriptions contribute no limits and
+// its failing rebuild does not block this tenant's TRLP build. On this branch
+// the gateway check returns plain errors for real mismatches, so all sibling
+// failures are skipped rather than propagated.
+func TestMaaSSubscriptionReconciler_SharedRouteSkipsSiblingGatewayMismatch(t *testing.T) {
+	const (
+		namespace    = "default"
+		tenantB      = "tenant-b"
+		aitenantNS   = "ai-tenants"
+		aitenantName = "tenant-b-ai"
+		llmisvcName  = "shared-llm"
+	)
+	route := &gatewayapiv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-route", Namespace: namespace, Labels: map[string]string{
+			"app.kubernetes.io/name":      llmisvcName,
+			"app.kubernetes.io/component": "llminferenceservice-router",
+			"app.kubernetes.io/part-of":   "llminferenceservice",
+		}},
+	}
+	refA := newMaaSModelRef("ref-a", namespace, "LLMInferenceService", llmisvcName)
+	refB := newMaaSModelRef("ref-b", namespace, "LLMInferenceService", llmisvcName)
+	subA := newMaaSSubscription("sub-a", namespace, "team-a", "ref-a", 100)
+	// sub-b lives in tenant-b's namespace but references the modelref in the
+	// model namespace, as cross-tenant subscriptions do.
+	subB := newMaaSSubscription("sub-b", tenantB, "team-b", "ref-b", 200)
+	subB.Spec.ModelRefs[0].Namespace = namespace
+
+	tenantBNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantB, Labels: map[string]string{
+		tenantreconcile.LabelManagedByAITenant: "true",
+	}}}
+	tenantBConfig := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+			Namespace: tenantB,
+			Labels: map[string]string{
+				tenantreconcile.LabelManagedByAITenant: "true",
+				tenantreconcile.LabelTenantName:        tenantB,
+			},
+			Annotations: map[string]string{
+				tenantreconcile.AnnotationAITenantName:      aitenantName,
+				tenantreconcile.AnnotationAITenantNamespace: aitenantNS,
+			},
+		},
+	}
+	// tenant-b's AITenant is ready with its own gateway, but the shared route
+	// does not reference it: a real gateway mismatch.
+	aitenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{Name: aitenantName, Namespace: aitenantNS}}
+	aitenant.Status.GatewayRef = maasv1alpha1.TenantGatewayRef{Name: "tenant-b-gw", Namespace: "openshift-ingress"}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(route, refA, refB, subA, subB, tenantBNS, tenantBConfig, aitenant).
+		WithStatusSubresource(&maasv1alpha1.MaaSSubscription{}, &maasv1alpha1.AITenant{}).
+		WithIndex(&maasv1alpha1.MaaSSubscription{}, "spec.modelRef", subscriptionModelRefIndexer).
+		Build()
+
+	r := &MaaSSubscriptionReconciler{
+		Client:                          c,
+		Scheme:                          scheme,
+		DefaultTenantNamespace:          namespace,
+		TenantNamespaceDiscoveryEnabled: true,
+	}
+	ctx := context.Background()
+
+	// Reconciling sub-a must succeed despite sub-b's tenant gateway not
+	// being on the route, and TRLP-a must cover only sub-a.
+	reqA := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-a", Namespace: namespace}}
+	if _, err := r.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("Reconcile sub-a must not fail on sibling tenant's gateway mismatch: %v", err)
+	}
+	trlpA := &unstructured.Unstructured{}
+	trlpA.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-a", Namespace: namespace}, trlpA); err != nil {
+		t.Fatalf("Get TokenRateLimitPolicy maas-trlp-ref-a: %v", err)
+	}
+	limits, found, err := unstructured.NestedMap(trlpA.Object, "spec", "limits")
+	if err != nil || !found {
+		t.Fatalf("TRLP maas-trlp-ref-a has no limits: found=%v err=%v", found, err)
+	}
+	raw, err := json.Marshal(limits)
+	if err != nil {
+		t.Fatalf("Marshal limits: %v", err)
+	}
+	if keyB := tenantB + "/sub-b@" + namespace + "/ref-b"; strings.Contains(string(raw), keyB) {
+		t.Errorf("TRLP maas-trlp-ref-a must not cover sub-b while its tenant gateway is not on the route: %s", raw)
+	}
+	if keyA := "default/sub-a@default/ref-a"; !strings.Contains(string(raw), keyA) {
+		t.Errorf("TRLP maas-trlp-ref-a must cover sub-a: %s", raw)
+	}
+
+	// The sibling rebuild for ref-b fails on the same mismatch and is
+	// skipped: it must not delete or corrupt the existing TRLP-a either.
+	if _, err := r.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("Reconcile sub-a again: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-a", Namespace: namespace}, trlpA); err != nil {
+		t.Fatalf("Get TokenRateLimitPolicy maas-trlp-ref-a after second reconcile: %v", err)
 	}
 }
 

@@ -846,8 +846,8 @@ func subInfosForModelRef(log logr.Logger, subs []maasv1alpha1.MaaSSubscription, 
 // fall to the gateway default-deny limit until an unrelated event rebuilt the
 // sibling (RHAI-135613). Every TRLP on a shared route is built from the union
 // of all modelrefs on the route, so each rebuild converges to identical
-// content and the no-op update check in updateExistingTRLP keeps repeated
-// rebuilds from fighting.
+// content and the no-op update check in reconcileTRLPForModel's update path
+// keeps repeated rebuilds from fighting.
 //
 // A sibling rebuild that fails is skipped and logged rather than failing this
 // subscription's reconcile: on this branch the tenant gateway validation
